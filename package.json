@@ -2,6 +2,7 @@
   "name": "pageturn",
   "private": true,
   "scripts": {
+    "build": "cd frontend && npm install && npm run build",
     "dev": "concurrently \"npm:dev:backend\" \"npm:dev:frontend\"",
     "dev:backend": "npm --prefix backend run dev",
     "dev:frontend": "npm --prefix frontend run dev",
