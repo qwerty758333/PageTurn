@@ -5,8 +5,9 @@ const cors = require('cors');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
-const { pool, init } = require('./db');
+const { PrismaClient } = require('@prisma/client');
 
+const prisma = new PrismaClient();
 const app = express();
 app.use(cors({ origin: true, credentials: true }));
 app.use(express.json());
@@ -15,38 +16,31 @@ const PORT = process.env.PORT || 4000;
 const JWT_SECRET = process.env.JWT_SECRET || 'change-me';
 const JWT_REFRESH_SECRET = process.env.JWT_REFRESH_SECRET || 'change-me-too';
 
-async function query(sql, params) {
-  const [rows] = await pool.execute(sql, params);
-  return rows;
-}
-
-(async () => {
-  try {
-    await init();
-  } catch (err) {
-    console.error('Unable to initialize database:', err);
-    process.exit(1);
-  }
-})();
-
 function generateAccessToken(user) {
   return jwt.sign({ userId: user.id, role: user.role }, JWT_SECRET, { expiresIn: '15m' });
 }
 
 async function storeRefreshToken(token, userId) {
-  await query(
-    'INSERT INTO refresh_tokens (token, userId, createdAt) VALUES (?, ?, ?)',
-    [token, userId, Date.now()],
-  );
+  await prisma.refresh_tokens.create({
+    data: {
+      token,
+      userId,
+      createdAt: Date.now(),
+    },
+  });
 }
 
 async function removeRefreshToken(token) {
-  await query('DELETE FROM refresh_tokens WHERE token = ?', [token]);
+  try {
+    await prisma.refresh_tokens.delete({ where: { token } });
+  } catch (err) {
+    // Ignore if it doesn't exist
+  }
 }
 
 async function hasRefreshToken(token) {
-  const rows = await query('SELECT token FROM refresh_tokens WHERE token = ?', [token]);
-  return rows.length > 0;
+  const record = await prisma.refresh_tokens.findUnique({ where: { token } });
+  return !!record;
 }
 
 function generateRefreshToken(user) {
@@ -80,31 +74,29 @@ const asyncHandler = (fn) => (req, res, next) => {
 };
 
 app.get('/', (req, res) => {
-  res.json({ message: 'PageTurn API is running' });
+  res.json({ message: 'PageTurn API is running with Prisma' });
 });
 
 app.post('/auth/register', asyncHandler(async (req, res) => {
   const { email, password, name } = req.body;
   if (!email || !password) return res.status(400).json({ error: 'Missing email or password' });
 
-  const existing = await query('SELECT id FROM users WHERE email = ?', [email.toLowerCase()]);
-  if (existing.length) return res.status(409).json({ error: 'Email already registered' });
+  const existing = await prisma.users.findUnique({ where: { email: email.toLowerCase() } });
+  if (existing) return res.status(409).json({ error: 'Email already registered' });
 
   const hashed = await bcrypt.hash(password, 10);
-  const user = {
-    id: crypto.randomUUID().replace(/-/g, ''),
-    email: email.toLowerCase(),
-    name: name || '',
-    passwordHash: hashed,
-    role: 'reader',
-    createdAt: Date.now(),
-    profile: { theme: 'light', preferences: {} },
-  };
-
-  await query(
-    'INSERT INTO users (id, email, name, passwordHash, role, createdAt, profile) VALUES (?, ?, ?, ?, ?, ?, ?)',
-    [user.id, user.email, user.name, user.passwordHash, user.role, user.createdAt, JSON.stringify(user.profile)],
-  );
+  
+  const user = await prisma.users.create({
+    data: {
+      id: crypto.randomUUID().replace(/-/g, ''),
+      email: email.toLowerCase(),
+      name: name || '',
+      passwordHash: hashed,
+      role: 'reader',
+      createdAt: Date.now(),
+      profile: { theme: 'light', preferences: {} },
+    }
+  });
 
   const accessToken = generateAccessToken(user);
   const refreshToken = generateRefreshToken(user);
@@ -116,8 +108,7 @@ app.post('/auth/login', asyncHandler(async (req, res) => {
   const { email, password } = req.body;
   if (!email || !password) return res.status(400).json({ error: 'Missing email or password' });
 
-  const rows = await query('SELECT * FROM users WHERE email = ?', [email.toLowerCase()]);
-  const user = rows[0];
+  const user = await prisma.users.findUnique({ where: { email: email.toLowerCase() } });
   if (!user) return res.status(401).json({ error: 'Invalid credentials' });
 
   const valid = await bcrypt.compare(password, user.passwordHash);
@@ -139,8 +130,7 @@ app.post('/auth/refresh', asyncHandler(async (req, res) => {
 
   try {
     const payload = jwt.verify(refreshToken, JWT_REFRESH_SECRET);
-    const rows = await query('SELECT * FROM users WHERE id = ?', [payload.userId]);
-    const user = rows[0];
+    const user = await prisma.users.findUnique({ where: { id: payload.userId } });
     if (!user) return res.status(401).json({ error: 'User not found' });
 
     const accessToken = generateAccessToken(user);
@@ -159,8 +149,11 @@ app.post('/auth/logout', asyncHandler(async (req, res) => {
 }));
 
 app.get('/auth/me', authMiddleware(), asyncHandler(async (req, res) => {
-  const rows = await query('SELECT id, email, name, role, profile FROM users WHERE id = ?', [req.user.userId]);
-  const user = rows[0];
+  const user = await prisma.users.findUnique({
+    where: { id: req.user.userId },
+    select: { id: true, email: true, name: true, role: true, profile: true }
+  });
+  
   if (!user) return res.status(404).json({ error: 'User not found' });
   
   // Parse JSON profile safely
@@ -179,9 +172,15 @@ app.get('/auth/me', authMiddleware(), asyncHandler(async (req, res) => {
 }));
 
 app.get('/books', asyncHandler(async (req, res) => {
-  const books = await query('SELECT * FROM books ORDER BY createdAt DESC');
+  const books = await prisma.books.findMany({
+    orderBy: { createdAt: 'desc' }
+  });
+  
+  // Since Prisma 7 with SQLite/MySQL often returns JSON as parsed object, handle gracefully
   const normalized = books.map((b) => ({
     ...b,
+    // Convert BigInt to Number for JSON serialization if needed
+    createdAt: Number(b.createdAt), 
     tags: b.tags ? (typeof b.tags === 'string' ? JSON.parse(b.tags) : b.tags) : [],
   }));
   res.json({ books: normalized });
@@ -189,12 +188,12 @@ app.get('/books', asyncHandler(async (req, res) => {
 
 app.get('/books/:id', asyncHandler(async (req, res) => {
   const { id } = req.params;
-  const books = await query('SELECT * FROM books WHERE id = ?', [id]);
-  const book = books[0];
+  const book = await prisma.books.findUnique({ where: { id } });
   if (!book) return res.status(404).json({ error: 'Book not found' });
   
   const normalized = {
     ...book,
+    createdAt: Number(book.createdAt),
     tags: book.tags ? (typeof book.tags === 'string' ? JSON.parse(book.tags) : book.tags) : [],
   };
   res.json({ book: normalized });
@@ -203,38 +202,37 @@ app.get('/books/:id', asyncHandler(async (req, res) => {
 app.post('/books', authMiddleware(['author', 'admin']), asyncHandler(async (req, res) => {
   const { title, description, isPublished, tags, coverUrl } = req.body;
 
-  const book = {
-    id: crypto.randomUUID().replace(/-/g, ''),
-    title: title || 'Untitled',
-    description: description || '',
-    authorId: req.user.userId,
-    isPublished: Boolean(isPublished) ? 1 : 0,
-    tags: Array.isArray(tags) ? tags : [],
-    coverUrl: coverUrl || '',
-    createdAt: Date.now(),
-  };
+  const book = await prisma.books.create({
+    data: {
+      id: crypto.randomUUID().replace(/-/g, ''),
+      title: title || 'Untitled',
+      description: description || '',
+      authorId: req.user.userId,
+      isPublished: Boolean(isPublished),
+      tags: Array.isArray(tags) ? tags : [],
+      coverUrl: coverUrl || '',
+      createdAt: Date.now(),
+    }
+  });
 
-  await query(
-    'INSERT INTO books (id, title, description, authorId, isPublished, tags, coverUrl, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-    [
-      book.id,
-      book.title,
-      book.description,
-      book.authorId,
-      book.isPublished,
-      JSON.stringify(book.tags),
-      book.coverUrl,
-      book.createdAt,
-    ],
-  );
-
-  res.status(201).json({ book });
+  res.status(201).json({ 
+    book: {
+      ...book,
+      createdAt: Number(book.createdAt)
+    } 
+  });
 }));
 
 // Global error handler
 app.use((err, req, res, next) => {
   console.error(err);
   res.status(500).json({ error: 'Internal Server Error' });
+});
+
+// Graceful shutdown for Prisma
+process.on('SIGINT', async () => {
+  await prisma.$disconnect();
+  process.exit(0);
 });
 
 app.listen(PORT, () => {

@@ -1,0 +1,42 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mysql"
+}
+
+model users {
+  id           String           @id @db.VarChar(32)
+  email        String           @unique @db.VarChar(255)
+  name         String?          @db.VarChar(255)
+  passwordHash String           @db.VarChar(255)
+  role         String           @default("reader") @db.VarChar(32)
+  createdAt    BigInt
+  profile      Json?
+  books        books[]
+  tokens       refresh_tokens[]
+}
+
+model refresh_tokens {
+  token     String @id @db.VarChar(512)
+  userId    String @db.VarChar(32)
+  createdAt BigInt
+  users     users  @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+model books {
+  id          String  @id @db.VarChar(32)
+  title       String  @db.VarChar(512)
+  description String? @db.Text
+  authorId    String? @db.VarChar(32)
+  isPublished Boolean @default(false)
+  tags        Json?
+  coverUrl    String? @db.VarChar(1024)
+  createdAt   BigInt
+  users       users?  @relation(fields: [authorId], references: [id], onDelete: SetNull)
+
+  @@index([authorId])
+}
